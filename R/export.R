@@ -28,7 +28,9 @@ abcd_levels <- list(
                                 `5` = "Graduate school or professional degree"),
   ab_g_dyn__cohort_income__hhold__6lvl = c(`1` = "< 25k", `2` = "25k to 50k",
                                            `3` = "50k to 75k", `4` = "75k to 100k",
-                                           `5` = "100k to 200k", `6` = "> 200k")
+                                           `5` = "100k to 200k", `6` = "> 200k"),
+  ab_g_dyn__design_mr__manufact = c(`1` = "GE", `2` = "Philips", `3` = "Siemens"),
+  mr_y_qc__incl__smri__t1_indicator = c(`0` = "No", `1` = "Yes")
 )
 
 # Turn an integer-coded column into a factor using a named vector of labels
@@ -101,10 +103,11 @@ unlabel_levels <- function(data) {
 }
 
 # Write every table of a sim_abcd() result:
-#   <dir>/demographics.parquet, <dir>/<block name>.parquet, <dir>/truth.rds
+#   <dir>/demographics.parquet, <dir>/qc_flags.parquet, <dir>/<block name>.parquet, <dir>/truth.rds
 write_sim_tables <- function(sim, dir = ".", labelled = TRUE) {
   if (!dir.exists(dir)) dir.create(dir, recursive = TRUE)
   write_sim_parquet(sim$demographics, file.path(dir, "demographics.parquet"), labelled)
+  if (!is.null(sim$qc)) write_sim_parquet(sim$qc, file.path(dir, "qc_flags.parquet"), labelled)
   for (nm in names(sim$tables)) {
     write_sim_parquet(sim$tables[[nm]], file.path(dir, paste0(nm, ".parquet")), labelled)
   }

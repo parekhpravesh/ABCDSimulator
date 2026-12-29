@@ -96,8 +96,9 @@ The labels live in `abcd_levels` in `R/export.R`.
 | File | Contents |
 |---|---|
 | `R/settings.R` | `sim_settings()` — every user-adjustable setting, with validation |
-| `R/structure.R` | `sim_structure()` — families, twins, sites, visits, dropout |
-| `R/demographics.R` | `sim_demographics()`, `demo_defaults()` — sex, education, income, genetic PCs, height, weight |
+| `R/structure.R` | `sim_structure()` — families, twins, sites, scanners, dates, planned visits |
+| `R/demographics.R` | `sim_demographics()`, `demo_defaults()` — sex, education, income, genetic PCs, height, weight; `sim_dropout()` — demographic-dependent attrition |
+| `R/missingness.R` | `sim_qc_flags()` — imaging QC flag table; `apply_missingness()` — QC-driven and MCAR missing values |
 | `R/blocks.R` | `block_spec()`, `block_summary()`, `sim_block()` — the conditional outcome machinery |
 | `R/random_blocks.R` | `random_block_spec()` — sample a block's parameters under a seed, optionally around a template; correlation builders |
 | `R/defaults_thickness.R` | `desikan_rois` (hand-set template) and `desikan_thickness_spec()` — jittered 68-ROI thickness block |
@@ -114,11 +115,20 @@ The labels live in `abcd_levels` in `R/export.R`.
 * `n_twin_pairs` families of two twins (MZ with probability `prop_mz`), then
   families of 1–3 children drawn from `family_size_probs`, until `n_subjects`
   is reached.
-* Families are nested in `n_sites` sites (uniformly).
-* Baseline age ~ Uniform(`age_baseline_range`); twins share it.
-* Visits at `visit_years` (+ N(0, `visit_gap_sd`) jitter after baseline), with
-  monotone dropout so that the fraction still present at visit *k* equals
-  `visit_retention[k]`.
+* Families are nested in `n_sites` sites, with site sizes proportional to
+  `site_weights` (equal by default; e.g. `site_weights = c(4, 1, 1, ...)` makes
+  site 1 four times larger than the others).
+* Each site has one manufacturer (`ab_g_dyn__design_mr__manufact`, drawn from
+  `scanner_manufacturer_probs`) and one or more scanners
+  (`scanners_per_site_probs`); each visit records the scanner used
+  (`ab_g_dyn__design_mr__serial`, e.g. `scanner-07-2`).
+* Baseline age ~ Uniform(`age_baseline_range`) and baseline date ~
+  Uniform(`baseline_date_range`, the 2016–2018 recruitment window); twins share
+  both. Date of birth (`ab_g_stc__cohort_dob`) and visit dates
+  (`ab_g_dyn__visit_dtt`) follow from them.
+* Visits at `visit_years` (+ N(0, `visit_gap_sd`) jitter after baseline). All
+  planned visits are generated here; dropout is applied after the
+  demographics exist (next step).
 
 ### 2. Demographics (`sim_demographics`)
 
@@ -136,8 +146,18 @@ Simple dependency chain, coefficients in `demo_defaults()`:
 Also carried: `participant_id`, `session_id` (`ses-00A`, `ses-02A`, …),
 `visit_number`, `ab_g_stc__design_id__fam`, `ab_g_stc__design_id__birth`,
 `ab_g_stc__design_famrel` (0 single / 1 sibling / 2 twin), `zygosity`
-(1 MZ / 2 DZ / NA; simulator-only column), `ab_g_dyn__design_site`,
-`ab_g_dyn__visit_age` (years).
+(1 MZ / 2 DZ / NA; simulator-only column), `ab_g_stc__cohort_dob`,
+`ab_g_dyn__design_site`, `ab_g_dyn__design_mr__manufact`,
+`ab_g_dyn__design_mr__serial`, `ab_g_dyn__visit_age` (years), `ab_g_dyn__visit_dtt`.
+
+**Dropout** (`sim_dropout`) is monotone (once a visit is missed, all later
+ones are) and depends on demographics: on the logit scale the probability of
+staying from one visit to the next is shifted by
+`dropout_coefs["income"] * (income − 3.5) + dropout_coefs["education"] * (education − 3)`
+plus a site effect with SD `dropout_coefs["site_sd"]`. At the reference
+demographics the retention equals `visit_retention`; with the defaults,
+~73 % of the lowest-income and ~88 % of the highest-income group reach the
+last visit.
 
 ### 3. Outcome blocks (`block_spec` + `sim_block`)
 
@@ -155,10 +175,11 @@ fraction from the settings:
 | Component | Shared by | Fraction |
 |---|---|---|
 | site | all rows at a site | `var_site` |
+| scanner | all rows scanned on the same scanner (only with `scanner_effect = TRUE`; otherwise this fraction goes to visit noise) | `var_scanner` |
 | family | all rows in a family | `var_family` |
 | twin pair | the two twins of a pair (twins only) | `var_twin_mz` or `var_twin_dz` |
 | subject | all visits of a participant | `var_subject` (minus the twin fraction for twins) |
-| visit | nothing (row-level noise) | `1 - var_site - var_family - var_subject` |
+| visit | nothing (row-level noise) | `1 - var_site - var_scanner - var_family - var_subject` |
 
 So the total residual variance is always `resid_cov`, and the implied
 correlations of residuals are: within subject across visits
@@ -225,11 +246,26 @@ Whatever was sampled is kept in `spec$generator`, so the truth object stays
 complete. The distributions for means, SDs, slopes, prevalences and numbers of
 levels are all function arguments that can be replaced.
 
-### 4. Everything together (`sim_abcd`)
+### 4. Imaging QC flags and missing values (`sim_qc_flags`, `apply_missingness`)
 
-`sim_abcd()` simulates the demographics table and then one table per block,
-each with its own seed (`settings$seed + block number`), and returns
-`list(demographics, tables, truth)`. Because every outcome table is a function
+`sim_qc_flags(demo, settings, seed)` returns a table keyed like any outcome
+table with `mr_y_qc__incl__smri__t1_indicator` (1 pass / 0 fail). The failure
+probability follows `qc_fail_coefs`: `logit P(fail) = qlogis(base) + age * (age − 10) + site effect`,
+so by default younger children and some sites fail more often (≈8 % at
+baseline, ≈2 % at the 6-year visit).
+
+`apply_missingness(table, qc = qc)` sets all outcome values of a visit to `NA`
+where the flag is 0 (missing at random given age and site); `mcar = 0.01`
+additionally blanks 1 % of values completely at random. Identifier columns are
+never blanked.
+
+### 5. Everything together (`sim_abcd`)
+
+`sim_abcd()` simulates the demographics table, the QC flag table, and then one
+table per block, each with its own seed (`settings$seed + block number`), and
+returns `list(demographics, qc, tables, truth)`. Blocks named in
+`imaging_blocks` (default `"desikan_thickness"`) get the scanner component and
+QC-driven missingness; `mcar` applies to every block. Because every outcome table is a function
 of the demographics table plus a seed, new tables can be added at any time
 without touching the existing ones. A block that must condition on another
 block's variables takes `merge_tables(demo, list(other_table))` as its `data`.
@@ -237,10 +273,14 @@ block's variables takes `merge_tables(demo, list(other_table))` as its `data`.
 ## Current limitations (v1)
 
 * Conditioning columns must be numeric; multi-level factors are not
-  dummy-coded (site enters only through its random effect).
+  dummy-coded (site and scanner enter only through their random effects).
 * The within-subject covariance across visits is compound-symmetric (one
   subject intercept); no random slopes or unstructured visit covariance.
-* No genetic relatedness matrix / additive-genetic component, no missing
-  values within an observed visit, no scanner effects.
-* Twin families contain exactly two children; no triplets.
+* No genetic relatedness matrix / additive-genetic component.
+* Twin families contain exactly two children; no triplets; siblings' baseline
+  ages are independent rather than spaced by birth order.
+* Missingness within a visit is either QC-driven (all values of the visit) or
+  MCAR; no item-specific MAR mechanisms.
 * The built-in thickness numbers are plausible hand-set values, not estimates.
+
+See `TODO.md` for the planned extensions.

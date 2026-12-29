@@ -5,12 +5,18 @@
 #
 #   1. Participants are grouped into families (twin pairs first, then families
 #      of 1-3 singletons/siblings drawn from settings$family_size_probs).
-#   2. Families are nested within sites.
-#   3. Each participant gets a baseline age; the skeleton is then expanded to
-#      one row per (participant, visit) with age at that visit, and visits are
-#      dropped with a monotone dropout process (once gone, gone).
+#   2. Families are nested within sites, with site sizes proportional to
+#      settings$site_weights (equal by default). Each site has one or more
+#      scanners of one manufacturer.
+#   3. Each participant gets a baseline age and a baseline date (hence a date
+#      of birth; twins share both). The skeleton is expanded to one row per
+#      (participant, planned visit) with age and date at that visit, and the
+#      scanner used at that visit.
 #
-# Returns a long data.frame with one row per observed visit and the columns:
+#   Dropout is NOT applied here, because it depends on demographics; see
+#   sim_dropout() in demographics.R.
+#
+# Returns a long data.frame with one row per planned visit and the columns:
 #   participant_id                 "sub-0000001", ...
 #   session_id                     "ses-00A", "ses-02A", ... (built from visit_years)
 #   visit_number                   1, 2, ...
@@ -19,8 +25,12 @@
 #                                  otherwise unique to the participant
 #   ab_g_stc__design_famrel        0 single, 1 sibling, 2 twin
 #   zygosity                       1 MZ, 2 DZ, NA for non-twins
+#   ab_g_stc__cohort_dob           date of birth
 #   ab_g_dyn__design_site          site number 1..n_sites
+#   ab_g_dyn__design_mr__manufact  1 GE, 2 Philips, 3 Siemens (one per site)
+#   ab_g_dyn__design_mr__serial    scanner ID used at that visit, e.g. "scanner-07-2"
 #   ab_g_dyn__visit_age            age in years at that visit
+#   ab_g_dyn__visit_dtt            date of that visit
 # ------------------------------------------------------------------------------
 
 sim_structure <- function(settings) {
@@ -59,35 +69,45 @@ sim_structure <- function(settings) {
                      family_id,
                      n_twin + seq_len(n_sub))
 
-  # ---- 2. sites: families are nested within sites ------------------------
-  site_of_family <- sample(seq_len(settings$n_sites), size = n_fam, replace = TRUE)
+  # ---- 2. sites and scanners ---------------------------------------------
+  # Unequal site sizes come from settings$site_weights (NULL = equal)
+  site_of_family <- sample(seq_len(settings$n_sites), size = n_fam, replace = TRUE,
+                           prob = settings$site_weights)
   site_id        <- site_of_family[family_id]
 
-  # ---- 3. baseline age (twins share it) ----------------------------------
+  # One manufacturer per site; one or more scanners per site
+  manufact_site <- sample(1:3, settings$n_sites, replace = TRUE,
+                          prob = settings$scanner_manufacturer_probs)
+  n_scanners    <- sample(seq_along(settings$scanners_per_site_probs), settings$n_sites,
+                          replace = TRUE, prob = settings$scanners_per_site_probs)
+
+  # ---- 3. baseline age and date (twins share both) -----------------------
   age0_family <- runif(n_fam, settings$age_baseline_range[1], settings$age_baseline_range[2])
   age0        <- runif(n_sub, settings$age_baseline_range[1], settings$age_baseline_range[2])
   age0[family_id <= n_twin] <- age0_family[family_id[family_id <= n_twin]]
 
+  date_range  <- as.numeric(settings$baseline_date_range)
+  date0_family <- runif(n_fam, date_range[1], date_range[2])
+  date0       <- runif(n_sub, date_range[1], date_range[2])
+  date0[family_id <= n_twin] <- date0_family[family_id[family_id <= n_twin]]
+  date0 <- as.Date(round(date0), origin = "1970-01-01")
+  dob   <- date0 - round(age0 * 365.25)
+
   subjects <- data.frame(
-    participant_id             = sprintf("sub-%07d", seq_len(n_sub)),
-    ab_g_stc__design_id__fam   = sprintf("fam-%06d", family_id),
-    ab_g_stc__design_id__birth = sprintf("birth-%07d", birth_id),
-    ab_g_stc__design_famrel    = famrel,
-    zygosity                   = zygosity,
-    ab_g_dyn__design_site      = site_id,
-    age_baseline               = age0,
+    participant_id                = sprintf("sub-%07d", seq_len(n_sub)),
+    ab_g_stc__design_id__fam      = sprintf("fam-%06d", family_id),
+    ab_g_stc__design_id__birth    = sprintf("birth-%07d", birth_id),
+    ab_g_stc__design_famrel       = famrel,
+    zygosity                      = zygosity,
+    ab_g_stc__cohort_dob          = dob,
+    ab_g_dyn__design_site         = site_id,
+    ab_g_dyn__design_mr__manufact = manufact_site[site_id],
+    age_baseline                  = age0,
     stringsAsFactors = FALSE
   )
 
-  # ---- 4. expand to visits with monotone dropout -------------------------
+  # ---- 4. expand to planned visits ---------------------------------------
   n_visits <- length(settings$visit_years)
-  # P(attend visit k | attended visit k-1) so that marginal retention matches settings
-  p_stay <- settings$visit_retention[-1] / settings$visit_retention[-n_visits]
-
-  attend <- matrix(TRUE, nrow = n_sub, ncol = n_visits)
-  for (k in seq_len(n_visits)[-1]) {
-    attend[, k] <- attend[, k - 1] & (runif(n_sub) < p_stay[k - 1])
-  }
 
   # Years since baseline at each visit, with jitter after baseline
   years_since <- matrix(rep(settings$visit_years, each = n_sub), nrow = n_sub)
@@ -101,8 +121,12 @@ sim_structure <- function(settings) {
   long$visit_number        <- rep(seq_len(n_visits), each = n_sub)
   long$session_id          <- session_labels[long$visit_number]
   long$ab_g_dyn__visit_age <- long$age_baseline + as.vector(years_since)
-  long <- long[as.vector(attend), ]
+  long$ab_g_dyn__visit_dtt <- long$ab_g_stc__cohort_dob + round(long$ab_g_dyn__visit_age * 365.25)
   long$age_baseline <- NULL
+
+  # Scanner used at each visit: one of the site's scanners, chosen per visit
+  which_scanner <- ceiling(runif(nrow(long)) * n_scanners[long$ab_g_dyn__design_site])
+  long$ab_g_dyn__design_mr__serial <- sprintf("scanner-%02d-%d", long$ab_g_dyn__design_site, which_scanner)
 
   # Order rows by participant then visit
   long <- long[order(long$participant_id, long$visit_number), ]

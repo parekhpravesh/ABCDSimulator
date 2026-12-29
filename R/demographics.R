@@ -2,7 +2,8 @@
 # demographics.R
 #
 # sim_demographics(): add the base demographic layer to the skeleton produced
-# by sim_structure(). These variables are simulated with a simple chain of
+# by sim_structure(). sim_dropout() (bottom of this file) then removes visits
+# depending on these demographics. These variables are simulated with a simple chain of
 # dependencies (not from a user-supplied covariance):
 #
 #   sex          <- independent (MZ twins share sex)
@@ -131,6 +132,48 @@ sim_demographics <- function(skel, settings, coefs = demo_defaults()) {
 
   out$height_offset <- NULL
   out$weight_offset <- NULL
+  rownames(out) <- NULL
+  out
+}
+
+# ------------------------------------------------------------------------------
+# sim_dropout(): remove visits with a monotone dropout process (once a
+# participant misses a visit, all later visits are missing) whose probability
+# depends on demographics. For each visit k > 1,
+#
+#   logit P(attend k | attended k-1) = qlogis(retention[k] / retention[k-1])
+#                                      + income    * (income - 3.5)
+#                                      + education * (education - 3)
+#                                      + site effect ~ N(0, site_sd)
+#
+# with the coefficients from settings$dropout_coefs. At the reference values
+# (income 3.5, education 3, average site) the marginal retention equals
+# settings$visit_retention; wealthier / more educated families are retained
+# more often, and sites differ in retention.
+# ------------------------------------------------------------------------------
+sim_dropout <- function(data, settings) {
+  n_visits <- length(settings$visit_years)
+  if (n_visits == 1) return(data)
+  p_stay <- settings$visit_retention[-1] / settings$visit_retention[-n_visits]
+  cf     <- settings$dropout_coefs
+
+  first <- !duplicated(data$participant_id)
+  subj  <- data[first, ]
+  n_sub <- nrow(subj)
+
+  site_effect <- rnorm(settings$n_sites, 0, cf["site_sd"])
+  shift <- cf["income"]    * (subj$ab_g_dyn__cohort_income__hhold__6lvl - 3.5) +
+           cf["education"] * (subj$ab_g_dyn__cohort_edu__cgs - 3) +
+           site_effect[subj$ab_g_dyn__design_site]
+
+  attend <- matrix(TRUE, nrow = n_sub, ncol = n_visits)
+  for (k in seq_len(n_visits)[-1]) {
+    p <- plogis(qlogis(p_stay[k - 1]) + shift)
+    attend[, k] <- attend[, k - 1] & (runif(n_sub) < p)
+  }
+
+  keep <- attend[cbind(match(data$participant_id, subj$participant_id), data$visit_number)]
+  out  <- data[keep, ]
   rownames(out) <- NULL
   out
 }

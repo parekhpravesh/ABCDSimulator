@@ -23,7 +23,9 @@ source_all("R")
 
 settings <- sim_settings(seed = 20260101)
 blocks   <- list(desikan_thickness_spec(), questionnaire_spec(settings))
-sim      <- sim_abcd(settings, blocks)
+# For the parameter-recovery checks, run without the scanner effect and the
+# QC-driven missingness (imaging_blocks = none); they are checked in section 7.
+sim      <- sim_abcd(settings, blocks, imaging_blocks = character(0))
 data     <- merge_tables(sim$demographics, sim$tables)   # wide table for the checks
 thk      <- blocks[[1]]
 qst      <- blocks[[2]]
@@ -192,4 +194,63 @@ cat(sprintf("   mixed block: binary prevalences %s (targets %s); categorical lev
             paste(sapply(tb[, 7:8], max), collapse = "/")))
 ok(all(abs(colMeans(tb[, 5:6]) - unlist(mixed$target_probs[c("mixed_003", "mixed_004")])) < 0.01),
    "free-mode binary variables hit their sampled prevalences")
+cat("\n")
+
+# ---- 7. structure features: dropout, scanners, dates, QC missingness -------
+cat("\n7. Dropout, scanners, dates, QC missingness\n")
+demo <- sim$demographics
+base <- demo[demo$visit_number == 1, ]
+last <- tapply(demo$visit_number, demo$participant_id, max)[base$participant_id]
+ret_income <- tapply(last == max(demo$visit_number), base$ab_g_dyn__cohort_income__hhold__6lvl, mean)
+cat("   P(reached last visit) by income level:", round(ret_income, 3), "\n")
+ok(all(diff(ret_income) > -0.02) && ret_income[6] > ret_income[1] + 0.05,
+   "retention increases with household income")
+ok(all(abs(table(demo$visit_number) / nrow(base) - settings$visit_retention) < 0.03),
+   "marginal retention within 0.03 of settings")
+
+ok(all(tapply(demo$ab_g_dyn__design_mr__manufact, demo$ab_g_dyn__design_site, function(x) length(unique(x))) == 1),
+   "one manufacturer per site")
+ok(all(sub("scanner-(..)-.*", "\\1", demo$ab_g_dyn__design_mr__serial) == sprintf("%02d", demo$ab_g_dyn__design_site)),
+   "scanner IDs are nested within sites")
+
+age_from_dates <- as.numeric(demo$ab_g_dyn__visit_dtt - demo$ab_g_stc__cohort_dob) / 365.25
+ok(max(abs(age_from_dates - demo$ab_g_dyn__visit_age)) < 2 / 365.25, "visit date - DOB equals visit age")
+tw <- base[base$ab_g_stc__design_famrel == 2, ]
+ok(all(tapply(as.numeric(tw$ab_g_stc__cohort_dob), tw$ab_g_stc__design_id__birth, function(x) length(unique(x))) == 1),
+   "twins share a date of birth")
+
+# scanner component: residual correlation between two visits of different
+# subjects on the same scanner vs the same site but different scanner
+thk_sc <- sim_block(demo, thk, settings, seed = 5, scanner_effect = TRUE)
+Xs <- cbind(1, demo$ab_g_dyn__visit_age, demo$ab_g_stc__cohort_sex)
+Rs <- as.matrix(thk_sc[, thk$vars]) - Xs %*% solve(crossprod(Xs), crossprod(Xs, as.matrix(thk_sc[, thk$vars])))
+two_scanner_sites <- names(which(tapply(demo$ab_g_dyn__design_mr__serial, demo$ab_g_dyn__design_site,
+                                        function(x) length(unique(x))) == 2))
+if (length(two_scanner_sites)) {
+  set.seed(2)
+  rows <- which(demo$ab_g_dyn__design_site %in% two_scanner_sites & demo$ab_g_stc__design_famrel == 0)
+  i <- sample(rows, min(4000, length(rows)))
+  same_sc <- sapply(i, function(r) sample(which(demo$ab_g_dyn__design_mr__serial == demo$ab_g_dyn__design_mr__serial[r] &
+                                                demo$participant_id != demo$participant_id[r]), 1))
+  diff_sc <- sapply(i, function(r) sample(which(demo$ab_g_dyn__design_site == demo$ab_g_dyn__design_site[r] &
+                                                demo$ab_g_dyn__design_mr__serial != demo$ab_g_dyn__design_mr__serial[r]), 1))
+  c_same <- mean(sapply(seq_len(ncol(Rs)), function(k) cor(Rs[i, k], Rs[same_sc, k])))
+  c_diff <- mean(sapply(seq_len(ncol(Rs)), function(k) cor(Rs[i, k], Rs[diff_sc, k])))
+  # With only a few two-scanner sites the realised site variance is noisy, so
+  # test the within-site contrast: same scanner minus other scanner = var_scanner
+  cat(sprintf("   residual correlation same scanner %.3f, same site/other scanner %.3f: difference %.3f (expected %.3f)\n",
+              c_same, c_diff, c_same - c_diff, settings$var_scanner))
+  ok(abs((c_same - c_diff) - settings$var_scanner) < 0.02, "scanner variance component recovered")
+}
+
+qc <- sim_qc_flags(demo, settings, seed = 3)
+fail_by_visit <- tapply(qc$mr_y_qc__incl__smri__t1_indicator == 0, qc$session_id, mean)
+cat("   T1 QC failure by visit:", round(fail_by_visit, 3), "\n")
+ok(all(diff(fail_by_visit) < 0), "QC failure decreases with age")
+tb <- apply_missingness(thk_sc, qc = qc, mcar = 0.01, seed = 4)
+na_qc <- is.na(tb[[3]])[qc$mr_y_qc__incl__smri__t1_indicator == 0]
+cat(sprintf("   missing after QC + 1%% MCAR: %.3f of values; QC-failed visits all NA: %s\n",
+            mean(is.na(as.matrix(tb[, thk$vars]))), all(na_qc)))
+ok(all(na_qc) && abs(mean(is.na(as.matrix(tb[, thk$vars]))) - (mean(fail_by_visit) * 1 + 0.01)) < 0.02,
+   "QC-driven and MCAR missingness applied")
 cat("\n")

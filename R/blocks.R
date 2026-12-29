@@ -23,8 +23,9 @@
 #       Y = intercept + D %*% coef + residual
 #
 #                   where the residual has the correlation structure resid_cov
-#                   and is split into site + family + twin + subject + visit
-#                   components according to the variance fractions in settings.
+#                   and is split into site + (scanner) + family + twin + subject
+#                   + visit components according to the variance fractions in
+#                   settings.
 #                   Binary / categorical outcomes are obtained by thresholding
 #                   the simulated (latent) values at empirical quantiles.
 # ------------------------------------------------------------------------------
@@ -139,10 +140,14 @@ block_summary <- function(data, vars, cond_vars = NULL) {
 # settings  from sim_settings(); supplies the variance fractions
 # seed      optional seed for this block (set it to make the table reproducible
 #           independently of other blocks)
+# scanner_effect  TRUE for imaging-type blocks: adds a scanner-level component
+#           (grouped by ab_g_dyn__design_mr__serial) with fraction
+#           settings$var_scanner. FALSE (default): that fraction goes to the
+#           visit-level noise instead, so the total variance is the same.
 # id_cols   identifier columns copied into the output
 # Returns a data.frame: id_cols + one column per outcome in spec$vars, one row
 # per row of `data`.
-sim_block <- function(data, spec, settings, seed = NULL,
+sim_block <- function(data, spec, settings, seed = NULL, scanner_effect = FALSE,
                       id_cols = c("participant_id", "session_id")) {
   if (!is.null(seed)) set.seed(seed)
   data <- unlabel_levels(data)        # factors (from a labelled file) -> integer codes
@@ -172,9 +177,10 @@ sim_block <- function(data, spec, settings, seed = NULL,
     Z[idx, , drop = FALSE]
   }
 
-  f_site   <- settings$var_site
-  f_family <- settings$var_family
-  f_visit  <- 1 - f_site - f_family - settings$var_subject
+  f_site    <- settings$var_site
+  f_scanner <- if (scanner_effect) settings$var_scanner else 0
+  f_family  <- settings$var_family
+  f_visit   <- 1 - f_site - f_scanner - f_family - settings$var_subject
 
   # subject fraction: var_subject, minus the twin share for twins
   is_twin  <- data$ab_g_stc__design_famrel == 2
@@ -185,6 +191,7 @@ sim_block <- function(data, spec, settings, seed = NULL,
 
   E <- sqrt(f_site)   * draw_level(data$ab_g_dyn__design_site) +
        sqrt(f_family) * draw_level(data$ab_g_stc__design_id__fam) +
+       (if (scanner_effect) sqrt(f_scanner) * draw_level(data$ab_g_dyn__design_mr__serial) else 0) +
        sqrt(f_subj)   * draw_level(data$participant_id) +
        sqrt(f_twin)   * draw_level(data$ab_g_stc__design_id__birth) +
        sqrt(f_visit)  * draw_level(seq_len(n))
